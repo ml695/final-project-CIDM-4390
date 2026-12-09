@@ -239,6 +239,34 @@ create or replace package body claims_api as
                 'Claim ' || p_claim_id || ' is not waiting for HR Benefits review.');
     end lock_claim_for_hr;
 
+    -- Locks an approved claim that is awaiting payment, for a Payroll user.
+    -- Any other claim or user is reported as not found. Payroll can't
+    -- record payment on their own claim.
+    procedure lock_claim_for_payroll (p_claim_id in claim.claim_id%type)
+    is
+        l_status  claim.status_code%type;
+        l_owner   claim.employee_id%type;
+    begin
+        select status_code, employee_id
+          into l_status, l_owner
+          from claim
+         where claim_id = p_claim_id
+           for update;
+
+        if l_status <> 'APPROVED' or claims_access.has_role(claims_access.c_payroll) <> 'Y' then
+            raise no_data_found;
+        end if;
+
+        if l_owner = current_employee_id then
+            raise_application_error(e_invalid,
+                'You cannot record payment on your own claim. Ask another Payroll specialist.');
+        end if;
+    exception
+        when no_data_found then
+            raise_application_error(e_not_found,
+                'Claim ' || p_claim_id || ' is not awaiting payment.');
+    end lock_claim_for_payroll;
+
     -- 1234.5 -> $1,234.50
     function money (p_amount in number) return varchar2
     is
@@ -1253,6 +1281,146 @@ create or replace package body claims_api as
                    || case when l_summary.count > 0 then ' ' || apex_string.join(l_summary, ' ') end,
                    1, 4000));
     end hr_decide_claim;
+
+    -- -----------------------------------------------------------------
+    -- Payroll (PBI #4)
+    -- -----------------------------------------------------------------
+
+    procedure record_payment (
+        p_claim_id           in claim.claim_id%type,
+        p_paid_amount        in claim.paid_amount%type,
+        p_paid_on            in claim.paid_on%type,
+        p_payment_reference  in claim.payment_reference%type
+    )
+    is
+        l_claim      claim%rowtype;
+        l_me         employee.employee_id%type;
+        l_reference  claim.payment_reference%type;
+        l_paid_on    date := trunc(p_paid_on);
+        l_summary    varchar2(4000);
+    begin
+        lock_claim_for_payroll(p_claim_id);
+        l_me := current_employee_id;
+
+        select * into l_claim from claim where claim_id = p_claim_id;
+
+        if p_paid_amount is null or l_paid_on is null or trim(p_payment_reference) is null then
+            raise_application_error(e_invalid, 'Enter the amount paid, the pay date and the payment reference.');
+        end if;
+        if length(trim(p_payment_reference)) > 60 then
+            raise_application_error(e_invalid, 'The payment reference can be at most 60 characters.');
+        end if;
+        l_reference := trim(p_payment_reference);
+
+        if p_paid_amount <> nvl(l_claim.approved_amount, -1) then
+            raise_application_error(e_invalid,
+                'The amount paid (' || money(p_paid_amount) || ') does not match the approved amount ('
+                || money(l_claim.approved_amount) || '). The claim was not marked paid. '
+                || 'Record a payment issue so it can be followed up.');
+        end if;
+        if l_paid_on > trunc(sysdate) then
+            raise_application_error(e_invalid,
+                'The pay date cannot be in the future. Record the payment once payroll confirms it was paid.');
+        end if;
+        if l_claim.decided_at is not null and l_paid_on < trunc(cast(l_claim.decided_at as date)) then
+            raise_application_error(e_invalid,
+                'The pay date cannot be before the claim was approved on '
+                || to_char(l_claim.decided_at, 'fmMonth DD, YYYY') || '.');
+        end if;
+
+        begin
+            update claim
+               set status_code            = 'PAID',
+                   assignee_id            = null,
+                   assignee_role          = null,
+                   paid_amount            = p_paid_amount,
+                   paid_on                = l_paid_on,
+                   payment_reference      = l_reference,
+                   payment_recorded_by_id = l_me,
+                   payment_recorded_at    = systimestamp,
+                   closed_at              = systimestamp,
+                   updated_at             = systimestamp
+             where claim_id = p_claim_id;
+        exception
+            when dup_val_on_index then
+                raise_application_error(e_invalid,
+                    'Payment reference ' || l_reference || ' is already recorded on another claim.');
+        end;
+
+        l_summary := 'Paid ' || money(p_paid_amount) || ' on '
+                     || to_char(l_paid_on, 'fmMonth DD, YYYY') || ', reference ' || l_reference || '.';
+
+        -- The claim is paid, so any open payment issue is settled.
+        update claim_payment_issue
+           set resolved_by_id  = l_me,
+               resolved_at     = systimestamp,
+               resolution_note = l_summary
+         where claim_id    = p_claim_id
+           and resolved_at is null;
+
+        log_action(p_claim_id, 'PAYMENT_CONFIRMED', 'APPROVED', 'PAID', l_summary);
+    end record_payment;
+
+    procedure record_payment_issue (
+        p_claim_id  in claim.claim_id%type,
+        p_issue     in varchar2
+    )
+    is
+        l_me employee.employee_id%type;
+    begin
+        lock_claim_for_payroll(p_claim_id);
+        require_text(p_issue, 'Describe why the payment failed, so it can be followed up.');
+        l_me := current_employee_id;
+
+        insert into claim_payment_issue (claim_id, issue_note, reported_by_id)
+        values (p_claim_id, substr(trim(p_issue), 1, 4000), l_me);
+
+        -- The claim stays approved and awaiting payment.
+        touch_claim(p_claim_id);
+
+        log_action(p_claim_id, 'PAYMENT_FAILED', 'APPROVED', 'APPROVED', substr(trim(p_issue), 1, 4000));
+    end record_payment_issue;
+
+    procedure resolve_payment_issue (
+        p_issue_id  in claim_payment_issue.issue_id%type,
+        p_note      in varchar2
+    )
+    is
+        l_claim_id     claim.claim_id%type;
+        l_resolved_at  claim_payment_issue.resolved_at%type;
+        l_issue        claim_payment_issue.issue_note%type;
+    begin
+        begin
+            select claim_id into l_claim_id from claim_payment_issue where issue_id = p_issue_id;
+        exception
+            when no_data_found then
+                raise_application_error(e_not_found, 'Payment issue ' || p_issue_id || ' was not found.');
+        end;
+
+        lock_claim_for_payroll(l_claim_id);
+        require_text(p_note, 'Say how the payment issue was resolved.');
+
+        select resolved_at, issue_note
+          into l_resolved_at, l_issue
+          from claim_payment_issue
+         where issue_id = p_issue_id
+           for update;
+
+        if l_resolved_at is not null then
+            raise_application_error(e_invalid, 'This payment issue has already been resolved.');
+        end if;
+
+        update claim_payment_issue
+           set resolved_by_id  = current_employee_id,
+               resolved_at     = systimestamp,
+               resolution_note = substr(trim(p_note), 1, 4000)
+         where issue_id = p_issue_id;
+
+        touch_claim(l_claim_id);
+
+        log_action(l_claim_id, 'PAYMENT_ISSUE_RESOLVED', 'APPROVED', 'APPROVED',
+            substr('Issue: ' || l_issue || ' Resolution: ' || trim(p_note), 1, 4000));
+    end resolve_payment_issue;
 
 end claims_api;
 /
