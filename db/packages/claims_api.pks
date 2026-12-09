@@ -2,6 +2,7 @@
 -- Claims API: the only place business rules live (see spec).
 -- APEX pages call these operations and hold no business logic.
 -- PBI #1 operations: drafts, courses, documents, submit.
+-- PBI #2 operations: manager endorse, return and decline; resubmit.
 -- =====================================================================
 create or replace package claims_api as
 
@@ -9,7 +10,7 @@ create or replace package claims_api as
     e_not_found      constant pls_integer := -20001;  -- claim/course/document missing or not yours
     e_no_employee    constant pls_integer := -20002;  -- login not linked to an employee
     e_invalid        constant pls_integer := -20003;  -- bad or missing input
-    e_not_editable   constant pls_integer := -20004;  -- claim is no longer a draft
+    e_not_editable   constant pls_integer := -20004;  -- claim is not a draft or returned
     e_cannot_submit  constant pls_integer := -20005;  -- submit_problems is not empty
 
     -- The employee linked to the current APEX login.
@@ -75,8 +76,35 @@ create or replace package claims_api as
     function submit_problems (p_claim_id in claim.claim_id%type) return apex_t_varchar2;
 
     -- Sends a complete draft to the employee's direct manager.
-    -- Raises e_cannot_submit, and the claim stays a draft, if anything is missing.
-    procedure submit_claim (p_claim_id in claim.claim_id%type);
+    -- A returned claim goes back to the person who returned it; p_response is
+    -- the employee's answer to their question and is kept in the history.
+    -- Raises e_cannot_submit, and the claim is not sent, if anything is missing.
+    procedure submit_claim (
+        p_claim_id  in claim.claim_id%type,
+        p_response  in varchar2 default null
+    );
+
+    -- Manager review (PBI #2) ---------------------------------------------
+    -- Only the manager the claim is assigned to can act, and only while it
+    -- is Submitted. Anyone else gets e_not_found.
+
+    -- Sends the claim on to HR Benefits. p_comment is optional.
+    procedure endorse_claim (
+        p_claim_id  in claim.claim_id%type,
+        p_comment   in varchar2 default null
+    );
+
+    -- Sends the claim back to the employee with a question (required).
+    procedure return_claim (
+        p_claim_id  in claim.claim_id%type,
+        p_question  in varchar2
+    );
+
+    -- Closes the claim. The reason (required) is shown to the employee.
+    procedure decline_claim (
+        p_claim_id  in claim.claim_id%type,
+        p_reason    in varchar2
+    );
 
 end claims_api;
 /

@@ -38,15 +38,48 @@ create or replace package body claims_api as
             raise_application_error(e_not_found, 'Claim ' || p_claim_id || ' was not found.');
     end own_claim_status;
 
-    -- Locks a claim the current user owns and that can still be changed.
-    -- PBI #2 adds RETURNED here so corrections can be made.
+    -- Locks a claim the current user owns and that can still be changed:
+    -- a draft, or a claim returned for correction.
     procedure lock_editable_claim (p_claim_id in claim.claim_id%type)
     is
     begin
-        if own_claim_status(p_claim_id, p_lock => true) not in ('DRAFT') then
-            raise_application_error(e_not_editable, 'Only a draft claim can be changed.');
+        if own_claim_status(p_claim_id, p_lock => true) not in ('DRAFT', 'RETURNED') then
+            raise_application_error(e_not_editable, 'Only a draft or returned claim can be changed.');
         end if;
     end lock_editable_claim;
+
+    -- Locks a Submitted claim that is waiting for the current user's review
+    -- as its manager. Any other claim is reported as not found.
+    procedure lock_claim_for_manager (p_claim_id in claim.claim_id%type)
+    is
+        l_status    claim.status_code%type;
+        l_assignee  claim.assignee_id%type;
+        l_role      claim.assignee_role%type;
+    begin
+        select status_code, assignee_id, assignee_role
+          into l_status, l_assignee, l_role
+          from claim
+         where claim_id = p_claim_id
+           for update;
+
+        if l_status <> 'SUBMITTED'
+           or l_role <> 'MANAGER'
+           or l_assignee is null
+           or l_assignee <> current_employee_id then
+            raise no_data_found;
+        end if;
+    exception
+        when no_data_found then
+            raise_application_error(e_not_found, 'Claim ' || p_claim_id || ' is not waiting for your review.');
+    end lock_claim_for_manager;
+
+    procedure require_text (p_text in varchar2, p_message in varchar2)
+    is
+    begin
+        if trim(p_text) is null then
+            raise_application_error(e_invalid, p_message);
+        end if;
+    end require_text;
 
     function claim_of_course (p_course_id in claim_course.course_id%type)
         return claim.claim_id%type
@@ -340,6 +373,7 @@ create or replace package body claims_api as
     function submit_problems (p_claim_id in claim.claim_id%type) return apex_t_varchar2
     is
         l_problems     apex_t_varchar2 := apex_t_varchar2();
+        l_status       claim.status_code%type;
         l_claim        claim%rowtype;
         l_manager_id   employee.manager_id%type;
         l_course_count pls_integer;
@@ -348,7 +382,8 @@ create or replace package body claims_api as
             return l_problems;
         end if;
 
-        if own_claim_status(p_claim_id, p_lock => false) <> 'DRAFT' then
+        l_status := own_claim_status(p_claim_id, p_lock => false);
+        if l_status not in ('DRAFT', 'RETURNED') then
             apex_string.push(l_problems, 'This claim has already been submitted.');
             return l_problems;
         end if;
@@ -396,7 +431,9 @@ create or replace package body claims_api as
                 'Attach a ' || lower(r.doc_type_label) || ' that covers ' || r.course_number || '.');
         end loop;
 
-        if l_manager_id is null then
+        -- A new claim goes to the direct manager. A returned claim goes back to
+        -- whoever returned it, so it does not need a manager on record.
+        if l_status = 'DRAFT' and l_manager_id is null then
             apex_string.push(l_problems,
                 'Your employee record has no direct manager, so the claim cannot be sent for review. '
                 || 'Contact HR Benefits.');
@@ -405,36 +442,127 @@ create or replace package body claims_api as
         return l_problems;
     end submit_problems;
 
-    procedure submit_claim (p_claim_id in claim.claim_id%type)
+    procedure submit_claim (
+        p_claim_id  in claim.claim_id%type,
+        p_response  in varchar2 default null
+    )
     is
-        l_problems    apex_t_varchar2;
-        l_manager_id  employee.manager_id%type;
+        l_problems     apex_t_varchar2;
+        l_status       claim.status_code%type;
+        l_returned_by  claim.returned_by_id%type;
+        l_return_role  claim.returned_by_role%type;
+        l_manager_id   employee.manager_id%type;
     begin
         lock_editable_claim(p_claim_id);
 
         l_problems := submit_problems(p_claim_id);
         if l_problems.count > 0 then
             raise_application_error(e_cannot_submit,
-                substr('The claim was saved as a draft and not submitted. '
+                substr('The claim was saved but not submitted. '
                        || apex_string.join(l_problems, ' '), 1, 2000));
         end if;
 
-        select e.manager_id
-          into l_manager_id
+        select c.status_code, c.returned_by_id, c.returned_by_role, e.manager_id
+          into l_status, l_returned_by, l_return_role, l_manager_id
           from claim c
           join employee e on e.employee_id = c.employee_id
          where c.claim_id = p_claim_id;
 
+        if l_status = 'DRAFT' then
+            -- First submission: to the direct manager.
+            update claim
+               set status_code   = 'SUBMITTED',
+                   assignee_id   = l_manager_id,
+                   assignee_role = 'MANAGER',
+                   submitted_at  = systimestamp,
+                   updated_at    = systimestamp
+             where claim_id = p_claim_id;
+
+            log_action(p_claim_id, 'SUBMITTED', 'DRAFT', 'SUBMITTED');
+
+        elsif l_return_role = 'MANAGER' then
+            -- Correction: back to the same manager who returned it, even if the
+            -- employee's manager has changed since.
+            update claim
+               set status_code      = 'SUBMITTED',
+                   assignee_id      = l_returned_by,
+                   assignee_role    = 'MANAGER',
+                   returned_by_id   = null,
+                   returned_by_role = null,
+                   return_reason    = null,
+                   updated_at       = systimestamp
+             where claim_id = p_claim_id;
+
+            log_action(p_claim_id, 'RESUBMITTED', 'RETURNED', 'SUBMITTED', trim(p_response));
+
+        else
+            -- PBI #3 adds claims returned by HR Benefits.
+            raise_application_error(e_invalid, 'This claim cannot be resubmitted yet. Contact HR Benefits.');
+        end if;
+    end submit_claim;
+
+    procedure endorse_claim (
+        p_claim_id  in claim.claim_id%type,
+        p_comment   in varchar2 default null
+    )
+    is
+    begin
+        lock_claim_for_manager(p_claim_id);
+
+        -- HR Benefits works as a team, so no single person is assigned.
         update claim
-           set status_code   = 'SUBMITTED',
-               assignee_id   = l_manager_id,
-               assignee_role = 'MANAGER',
-               submitted_at  = systimestamp,
+           set status_code   = 'ENDORSED',
+               assignee_id   = null,
+               assignee_role = 'HR_BENEFITS',
                updated_at    = systimestamp
          where claim_id = p_claim_id;
 
-        log_action(p_claim_id, 'SUBMITTED', 'DRAFT', 'SUBMITTED');
-    end submit_claim;
+        log_action(p_claim_id, 'ENDORSED', 'SUBMITTED', 'ENDORSED', trim(p_comment));
+    end endorse_claim;
+
+    procedure return_claim (
+        p_claim_id  in claim.claim_id%type,
+        p_question  in varchar2
+    )
+    is
+        l_manager_id employee.employee_id%type := current_employee_id;
+    begin
+        lock_claim_for_manager(p_claim_id);
+        require_text(p_question, 'Enter the question the employee needs to answer.');
+
+        update claim
+           set status_code      = 'RETURNED',
+               assignee_id      = employee_id,          -- the claim's own employee
+               assignee_role    = 'EMPLOYEE',
+               returned_by_id   = l_manager_id,
+               returned_by_role = 'MANAGER',
+               return_reason    = trim(p_question),
+               updated_at       = systimestamp
+         where claim_id = p_claim_id;
+
+        log_action(p_claim_id, 'RETURNED', 'SUBMITTED', 'RETURNED', trim(p_question));
+    end return_claim;
+
+    procedure decline_claim (
+        p_claim_id  in claim.claim_id%type,
+        p_reason    in varchar2
+    )
+    is
+    begin
+        lock_claim_for_manager(p_claim_id);
+        require_text(p_reason, 'Enter the reason for declining the claim.');
+
+        update claim
+           set status_code    = 'DECLINED',
+               assignee_id    = null,
+               assignee_role  = null,
+               decline_reason = trim(p_reason),
+               closed_at      = systimestamp,
+               updated_at     = systimestamp
+         where claim_id = p_claim_id;
+
+        log_action(p_claim_id, 'DECLINED', 'SUBMITTED', 'DECLINED', trim(p_reason));
+    end decline_claim;
 
 end claims_api;
 /
