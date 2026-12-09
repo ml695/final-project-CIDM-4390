@@ -25,7 +25,7 @@ select v.claim_id,
        v.total_cost,
        case v.assignee_role
            when 'EMPLOYEE' then 'You'
-           else v.next_action_name || ' (' || v.next_action_role || ')'
+           else v.next_action_label               -- view column added in PBI #2
        end                                              as next_action_by,
        v.submitted_at
   from claim_summary_v v
@@ -48,7 +48,7 @@ select v.claim_id,
        v.total_cost,
        case v.assignee_role
            when 'EMPLOYEE' then 'You'
-           else v.next_action_name || ' (' || v.next_action_role || ')'
+           else v.next_action_label               -- view column added in PBI #2
        end                                              as next_action_by
   from claim_summary_v v
  where v.claim_id    = :P10_CLAIM_ID
@@ -80,7 +80,8 @@ begin
     end if;
 end;
 */
--- Server-side condition: Item P10_STATUS_CODE is null or = DRAFT.
+-- Server-side condition: Item P10_STATUS_CODE is null, DRAFT or RETURNED
+-- (PL/SQL Expression: nvl(:P10_STATUS_CODE, 'DRAFT') in ('DRAFT', 'RETURNED')).
 -- Branch after processing back to page 10 with P10_CLAIM_ID set, so a new
 -- draft can be reopened later.
 
