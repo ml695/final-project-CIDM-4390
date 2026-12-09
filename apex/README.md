@@ -19,7 +19,11 @@ APEX can't run scripts that include other files, so `install/` holds the `db/` s
 1. In APEX, go to **SQL Workshop → SQL Scripts → Upload**, and upload `install/install_all.sql` (or `01_schema.sql`, then `02_test_data.sql`).
 2. Open the script and click **Run**, then **Run Now**.
 3. On the results page, the summary should show no errors. Then upload and run `install/03_verify.sql`: no invalid objects, and row counts as listed in its comments.
-4. Run it in an empty schema. If you run it a second time, the `create table` statements fail. To start over, run `install/99_uninstall.sql` first.
+4. Run the install scripts only once, in an empty schema:
+   - `01_schema.sql` or `install_all.sql` run a second time fails, because the tables already exist.
+   - `02_test_data.sql` run a second time adds duplicate claims.
+
+   To start over, run `install/99_uninstall.sql`, then install again. `03_verify.sql` changes nothing and can be run as often as you like.
 
 ### Option B: Supporting Objects (installs with the app)
 
