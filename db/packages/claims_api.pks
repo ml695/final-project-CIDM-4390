@@ -4,6 +4,7 @@
 -- PBI #1 operations: drafts, courses, documents, submit.
 -- PBI #2 operations: manager endorse, return and decline; resubmit.
 -- PBI #3 operations: HR Benefits verification, limits, return, decision.
+-- PBI #4 operations: Payroll records payments and payment issues.
 -- =====================================================================
 create or replace package claims_api as
 
@@ -207,6 +208,38 @@ create or replace package claims_api as
     procedure hr_decide_claim (
         p_claim_id  in claim.claim_id%type,
         p_note      in varchar2 default null
+    );
+
+    -- Payroll (PBI #4) ----------------------------------------------------
+    -- Only a Payroll user can act, only while the claim is Approved -
+    -- Awaiting Payment, and never on their own claim. Anyone else gets
+    -- e_not_found. Payroll never changes a review decision.
+
+    -- Records a payment confirmed by the separate payroll process: the
+    -- amount, the pay date and the payroll reference. The amount must
+    -- match the approved amount; if it doesn't, record a payment issue
+    -- instead. The claim moves to Paid and closes, open payment issues are
+    -- resolved, and the employee sees the amount, date and reference.
+    procedure record_payment (
+        p_claim_id           in claim.claim_id%type,
+        p_paid_amount        in claim.paid_amount%type,
+        p_paid_on            in claim.paid_on%type,
+        p_payment_reference  in claim.payment_reference%type
+    );
+
+    -- Records that a payment failed (required description). The claim
+    -- stays Approved - Awaiting Payment and the issue stays open for
+    -- follow-up.
+    procedure record_payment_issue (
+        p_claim_id  in claim.claim_id%type,
+        p_issue     in varchar2
+    );
+
+    -- Closes an open payment issue without paying the claim, e.g. once the
+    -- payment has been sent again. The note (required) says what was done.
+    procedure resolve_payment_issue (
+        p_issue_id  in claim_payment_issue.issue_id%type,
+        p_note      in varchar2
     );
 
 end claims_api;
